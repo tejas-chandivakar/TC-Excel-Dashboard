@@ -1,0 +1,17 @@
+{
+  "name": "tc-excel-dashboard",
+  "version": "0.1.0",
+  "description": "Drop in any Excel or CSV file and get a dashboard — one offline HTML file.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "webtoxl": "github:tejas-chandivakar/WebToXL"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
