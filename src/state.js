@@ -10,15 +10,22 @@ export const state = {
   sheetIndex: 0,
   sheetName: '',
   headerRow: null,
-  columns: [],       // [{ key, name, originalName, type, numeric, format, hidden, order, numFmt }]
-  rawRecords: [],    // original values as read
-  records: [],       // values coerced to current column types
-  filters: {},       // key -> filter descriptor
+  columns: [],
+  rawRecords: [],
+  records: [],
+  filters: {},
+  crossFilter: null,  // { key, value } — set by chart clicks
   charts: [],
-  sort: null,        // { key, dir: 1|-1 }
+  chartOrder: [],     // chart id order for drag-reorder
+  hiddenCharts: [],   // chart ids that are hidden
+  customKpis: [],     // [{ id, label, col, agg, type, fmtCol }]
+  sort: null,
   search: '',
   page: 0,
   settings: loadSettings(),
+  conditionalFmtRules: {}, // key -> { mode: 'bar'|'scale', min, max }
+  calculatedColumns: [],   // [{ id, name, expr }]
+  loading: false,
 };
 
 export function fileConfigKey() {
@@ -36,7 +43,6 @@ export function buildSheet(sheetIndex, headerRow) {
   state.headerRow = built.headerRow;
   state.rawRecords = built.records;
 
-  // base columns with default formats + order
   let columns = built.columns.map((c, i) => ({
     ...c,
     format: defaultFormat(c.type, state.settings),
@@ -54,11 +60,17 @@ export function buildSheet(sheetIndex, headerRow) {
         return s ? { ...c, type: s.type ?? c.type, name: s.name ?? c.name, hidden: s.hidden ?? false, order: s.order ?? c.order, format: s.format ?? c.format, numeric: isNumeric(s.type ?? c.type) } : c;
       });
     }
+    if (saved && saved.charts) state.charts = saved.charts;
+    if (saved && saved.customKpis) state.customKpis = saved.customKpis;
+    if (saved && saved.chartOrder) state.chartOrder = saved.chartOrder;
+    if (saved && saved.conditionalFmt) state.conditionalFmtRules = saved.conditionalFmt;
   }
 
   state.columns = columns;
   recoerceAll();
+  applyCalculatedColumns();
   state.filters = {};
+  state.crossFilter = null;
   state.sort = null;
   state.search = '';
   state.page = 0;
@@ -68,16 +80,15 @@ function isNumeric(type) {
   return ['integer', 'number', 'currency', 'percent'].includes(type);
 }
 
-/** Re-coerce every record from raw values to current column types. */
 export function recoerceAll() {
   state.records = state.rawRecords.map((raw) => {
     const rec = {};
     for (const c of state.columns) rec[c.key] = coerce(raw[c.key], c.type);
     return rec;
   });
+  applyCalculatedColumns();
 }
 
-/** Change one column's type and re-coerce just that column. */
 export function setColumnType(key, type) {
   const col = state.columns.find((c) => c.key === key);
   if (!col) return;
@@ -97,12 +108,21 @@ export function orderedColumns() {
 }
 export function col(key) { return state.columns.find((c) => c.key === key); }
 
-/** Records after filters, search and sort. */
+/** Records after filters, cross-filter, search and sort. */
 export function derived() {
   let rows = state.records;
   const fEntries = Object.entries(state.filters);
   if (fEntries.length) {
     rows = rows.filter((r) => fEntries.every(([key, f]) => matchFilter(r[key], f)));
+  }
+  // cross-filter from chart click
+  if (state.crossFilter) {
+    const { key, value } = state.crossFilter;
+    rows = rows.filter((r) => {
+      const v = r[key];
+      if (value instanceof Date && v instanceof Date) return v.getTime() === value.getTime();
+      return v === value || String(v) === String(value);
+    });
   }
   if (state.search.trim()) {
     const q = state.search.trim().toLowerCase();
@@ -146,5 +166,86 @@ export function columnConfigForSave() {
     headerRow: state.headerRow,
     columns: state.columns.map((c) => ({ key: c.key, name: c.name, type: c.type, hidden: c.hidden, order: c.order, format: c.format })),
     charts: state.charts,
+    customKpis: state.customKpis,
+    chartOrder: state.chartOrder,
+    conditionalFmt: state.conditionalFmtRules,
   };
+}
+
+/** Column stats for conditional formatting. */
+export function colMinMax(key) {
+  let min = Infinity, max = -Infinity;
+  for (const r of state.records) {
+    const v = r[key];
+    if (typeof v === 'number') { if (v < min) min = v; if (v > max) max = v; }
+  }
+  return { min: min === Infinity ? 0 : min, max: max === -Infinity ? 0 : max };
+}
+
+/** Data quality stats for all columns. */
+export function dataQuality() {
+  const total = state.records.length;
+  const cols = visibleColumns();
+  let totalBlanks = 0;
+  const colStats = cols.map(c => {
+    let blanks = 0, mismatches = 0;
+    for (const r of state.records) {
+      const v = r[c.key];
+      if (v == null || v === '') blanks++;
+      else if (c.numeric && typeof v !== 'number') mismatches++;
+      else if ((c.type === 'date' || c.type === 'datetime') && !(v instanceof Date)) mismatches++;
+    }
+    totalBlanks += blanks;
+    return { key: c.key, name: c.name, type: c.type, blanks, mismatches, total };
+  });
+  // Duplicate rows (compare all visible columns stringified)
+  const seen = new Set();
+  let dupes = 0;
+  for (const r of state.records) {
+    const sig = cols.map(c => String(r[c.key] ?? '')).join('\x00');
+    if (seen.has(sig)) dupes++;
+    else seen.add(sig);
+  }
+  return { total, totalBlanks, dupes, colStats };
+}
+
+/** Apply calculated columns to records. */
+function applyCalculatedColumns() {
+  for (const cc of state.calculatedColumns) {
+    for (const r of state.records) {
+      r[cc.id] = evalExpr(cc.expr, r);
+    }
+  }
+}
+
+/** Simple expression evaluator: supports +, -, *, /, column references in [brackets], numbers. */
+export function evalExpr(expr, record) {
+  try {
+    let e = expr.replace(/\[([^\]]+)\]/g, (_, name) => {
+      const v = record[name];
+      return typeof v === 'number' ? v : 'NaN';
+    });
+    // Only allow safe characters
+    if (!/^[\d\s+\-*/().NaN]+$/.test(e)) return null;
+    const result = Function('"use strict"; return (' + e + ')')();
+    return typeof result === 'number' && !Number.isNaN(result) ? Math.round(result * 1e6) / 1e6 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Add a calculated column. */
+export function addCalculatedColumn(name, expr) {
+  const id = '__calc_' + Date.now();
+  const cc = { id, name, expr };
+  state.calculatedColumns.push(cc);
+  state.columns.push({ key: id, name, originalName: name, type: 'number', numeric: true, format: defaultFormat('number', state.settings), hidden: false, order: state.columns.length, numFmt: '', calculated: true });
+  applyCalculatedColumns();
+  return cc;
+}
+
+export function removeCalculatedColumn(id) {
+  state.calculatedColumns = state.calculatedColumns.filter(c => c.id !== id);
+  state.columns = state.columns.filter(c => c.key !== id);
+  for (const r of state.records) delete r[id];
 }

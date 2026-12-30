@@ -28,8 +28,7 @@ function niceTicks(min, max, count = 5) {
 }
 
 function frame(w, h) {
-  const root = svg('svg', { viewBox: `0 0 ${w} ${h}`, class: 'chart-svg', preserveAspectRatio: 'xMidYMid meet' });
-  return root;
+  return svg('svg', { viewBox: `0 0 ${w} ${h}`, class: 'chart-svg', preserveAspectRatio: 'xMidYMid meet' });
 }
 
 function tip(root) {
@@ -51,7 +50,7 @@ function tip(root) {
 
 const PAD = { l: 52, r: 16, t: 14, b: 42 };
 
-export function lineChart(data, { yType = 'number', yFmt = {}, xFmt = {}, color = PALETTE[0], w = 640, h = 320 } = {}) {
+export function lineChart(data, { yType = 'number', yFmt = {}, xFmt = {}, color = PALETTE[0], w = 640, h = 320, onCrossFilter } = {}) {
   const root = frame(w, h);
   if (!data.length) return empty(root);
   const iw = w - PAD.l - PAD.r, ih = h - PAD.t - PAD.b;
@@ -77,6 +76,7 @@ export function lineChart(data, { yType = 'number', yFmt = {}, xFmt = {}, color 
     const dot = svg('circle', { cx, cy, r: 3.5, fill: color, class: 'dot' });
     dot.addEventListener('mouseenter', () => setTip(cx, cy, `${labelText(d.label, xFmt)}: ${formatValue(d.value, yType, yFmt)}`));
     dot.addEventListener('mouseleave', () => setTip(null));
+    if (onCrossFilter) dot.addEventListener('click', () => onCrossFilter(d.label));
     root.append(dot);
     if (i % Math.ceil(data.length / 8) === 0 || i === data.length - 1) {
       root.append(svg('text', { x: cx, y: h - PAD.b + 16, 'text-anchor': 'middle', class: 'axis', 'font-size': 10 }, labelText(d.label, xFmt, true)));
@@ -85,19 +85,30 @@ export function lineChart(data, { yType = 'number', yFmt = {}, xFmt = {}, color 
   return root;
 }
 
-export function barChart(data, { yType = 'number', yFmt = {}, xFmt = {}, color = PALETTE[0], w = 640, h = 320, horizontal = false } = {}) {
+export function areaChart(data, opts = {}) {
+  // Area chart is a line chart with heavier fill
+  const root = lineChart(data, { ...opts });
+  // Find the fill path and increase opacity
+  const fill = root.querySelector('path[fill-opacity]');
+  if (fill) fill.setAttribute('fill-opacity', '0.25');
+  return root;
+}
+
+export function barChart(data, { yType = 'number', yFmt = {}, xFmt = {}, color = PALETTE[0], w = 640, h = 320, horizontal = false, onCrossFilter, activeCF } = {}) {
   const root = frame(w, h);
   if (!data.length) return empty(root);
+
+  if (horizontal) return horizontalBarChart(data, { yType, yFmt, xFmt, color, w, h, onCrossFilter, activeCF });
+
   const iw = w - PAD.l - PAD.r, ih = h - PAD.t - PAD.b;
   const vals = data.map((d) => d.value);
   const ticks = niceTicks(Math.min(0, ...vals), Math.max(...vals, 0));
   const vMin = ticks[0], vMax = ticks[ticks.length - 1];
   const setTip = tip(root);
-  const band = (horizontal ? ih : iw) / data.length;
+  const band = iw / data.length;
   const bw = Math.min(band * 0.7, 60);
 
   for (const t of ticks) {
-    if (horizontal) continue;
     const yy = PAD.t + ih - ((t - vMin) / (vMax - vMin || 1)) * ih;
     root.append(svg('line', { x1: PAD.l, x2: w - PAD.r, y1: yy, y2: yy, class: 'grid' }));
     root.append(svg('text', { x: PAD.l - 8, y: yy + 4, 'text-anchor': 'end', class: 'axis', 'font-size': 11 }, formatNumber(t, { decimals: 0 })));
@@ -107,16 +118,51 @@ export function barChart(data, { yType = 'number', yFmt = {}, xFmt = {}, color =
     const bx = PAD.l + i * band + (band - bw) / 2;
     const bh = t * ih;
     const by = PAD.t + ih - bh;
-    const rect = svg('rect', { x: bx, y: by, width: bw, height: Math.max(0, bh), rx: 4, fill: color, class: 'bar' });
+    const isActive = activeCF != null && String(d.label) === String(activeCF);
+    const rect = svg('rect', { x: bx, y: by, width: bw, height: Math.max(0, bh), rx: 4, fill: color, class: 'bar' + (isActive ? ' cf-active' : '') });
     rect.addEventListener('mouseenter', () => setTip(bx + bw / 2, by, `${labelText(d.label, xFmt)}: ${formatValue(d.value, yType, yFmt)}`));
     rect.addEventListener('mouseleave', () => setTip(null));
+    if (onCrossFilter) rect.addEventListener('click', () => onCrossFilter(d.label));
     root.append(rect);
-    root.append(svg('text', { x: bx + bw / 2, y: h - PAD.b + 16, 'text-anchor': 'middle', class: 'axis', 'font-size': 10 }, labelText(d.label, xFmt, true)));
+    if (data.length <= 15) {
+      root.append(svg('text', { x: bx + bw / 2, y: h - PAD.b + 16, 'text-anchor': 'middle', class: 'axis', 'font-size': 10 }, labelText(d.label, xFmt, true)));
+    }
   });
   return root;
 }
 
-export function donutChart(data, { yType = 'number', yFmt = {}, w = 640, h = 320 } = {}) {
+function horizontalBarChart(data, { yType, yFmt, xFmt, color, w, h, onCrossFilter, activeCF }) {
+  const padL = 100, padR = 16, padT = 14, padB = 24;
+  const root = frame(w, h);
+  const iw = w - padL - padR, ih = h - padT - padB;
+  const vals = data.map(d => d.value);
+  const vMax = Math.max(...vals, 0);
+  const ticks = niceTicks(0, vMax);
+  const maxTick = ticks[ticks.length - 1] || 1;
+  const band = ih / data.length;
+  const bh = Math.min(band * 0.7, 30);
+  const setTip = tip(root);
+
+  for (const t of ticks) {
+    const xx = padL + (t / maxTick) * iw;
+    root.append(svg('line', { x1: xx, x2: xx, y1: padT, y2: h - padB, class: 'grid' }));
+    root.append(svg('text', { x: xx, y: h - padB + 14, 'text-anchor': 'middle', class: 'axis', 'font-size': 10 }, formatNumber(t, { decimals: 0 })));
+  }
+  data.forEach((d, i) => {
+    const by = padT + i * band + (band - bh) / 2;
+    const bw = Math.max(0, (d.value / maxTick) * iw);
+    const isActive = activeCF != null && String(d.label) === String(activeCF);
+    const rect = svg('rect', { x: padL, y: by, width: bw, height: bh, rx: 4, fill: color, class: 'bar' + (isActive ? ' cf-active' : '') });
+    rect.addEventListener('mouseenter', () => setTip(padL + bw, by, `${labelText(d.label, xFmt)}: ${formatValue(d.value, yType, yFmt)}`));
+    rect.addEventListener('mouseleave', () => setTip(null));
+    if (onCrossFilter) rect.addEventListener('click', () => onCrossFilter(d.label));
+    root.append(rect);
+    root.append(svg('text', { x: padL - 6, y: by + bh / 2 + 4, 'text-anchor': 'end', class: 'axis', 'font-size': 10 }, labelText(d.label, xFmt, true)));
+  });
+  return root;
+}
+
+export function donutChart(data, { yType = 'number', yFmt = {}, w = 640, h = 320, onCrossFilter, activeCF } = {}) {
   const root = frame(w, h);
   if (!data.length) return empty(root);
   const cx = h / 2 + 10, cy = h / 2, rOut = Math.min(h, w) / 2 - 24, rIn = rOut * 0.58;
@@ -130,15 +176,16 @@ export function donutChart(data, { yType = 'number', yFmt = {}, w = 640, h = 320
     const p = (r, a) => `${cx + r * Math.cos(a)},${cy + r * Math.sin(a)}`;
     const path = `M${p(rOut, a0)} A${rOut},${rOut} 0 ${large} 1 ${p(rOut, a1)} L${p(rIn, a1)} A${rIn},${rIn} 0 ${large} 0 ${p(rIn, a0)} Z`;
     const col = PALETTE[i % PALETTE.length];
-    const seg = svg('path', { d: path, fill: col, class: 'seg' });
+    const isActive = activeCF != null && String(d.label) === String(activeCF);
+    const seg = svg('path', { d: path, fill: col, class: 'seg' + (isActive ? ' cf-active' : '') });
     seg.addEventListener('mouseenter', () => setTip(cx, cy - rOut, `${d.label}: ${formatValue(d.value, yType, yFmt)} (${(frac * 100).toFixed(1)}%)`));
     seg.addEventListener('mouseleave', () => setTip(null));
+    if (onCrossFilter) seg.addEventListener('click', () => onCrossFilter(d.label));
     root.append(seg);
     a0 = a1;
   });
   root.append(svg('text', { x: cx, y: cy - 4, 'text-anchor': 'middle', 'font-size': 13, class: 'axis' }, 'Total'));
   root.append(svg('text', { x: cx, y: cy + 16, 'text-anchor': 'middle', 'font-size': 16, 'font-weight': 600, fill: 'var(--fg)' }, formatNumber(total, { decimals: 0 })));
-  // Legend
   const lx = cx + rOut + 24;
   data.slice(0, 10).forEach((d, i) => {
     const ly = cy - rOut + i * 22 + 6;
@@ -183,7 +230,7 @@ function labelText(label, fmt, short = false) {
   const s = String(label ?? '');
   return short ? truncate(s, 10) : s;
 }
-function truncate(s, n) { return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+function truncate(s, n) { return s.length > n ? s.slice(0, n - 1) + '\u2026' : s; }
 function empty(root) {
   const vb = root.viewBox.baseVal;
   root.append(svg('text', { x: vb.width / 2, y: vb.height / 2, 'text-anchor': 'middle', class: 'axis', 'font-size': 13 }, 'No data'));
